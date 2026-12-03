@@ -6,8 +6,10 @@
 //   2. Redirect pages for moved content (redirects.mjs).
 //   3. The files, synced to the storage zone (bunny-sync.mjs).
 //   4. The zone's redirect edge rules, replaced with the current set.
-//   5. A purge, so the new build is live now rather than when the edge TTL lapses.
-//   6. Every redirect checked on the live site.
+//   5. A purge of the whole pull zone, so the new build is live now rather than
+//      when the edge TTL lapses.
+//   6. The live front page checked to be the one this build uploaded, and every
+//      redirect checked on the live site.
 //
 // Every step fails the build. A build that is synced but not purged, or whose
 // redirects did not take, is not a published build, and only a failure is seen.
@@ -20,7 +22,6 @@
 //   BUNNY_API_KEY                   account API key (pull zone, edge rules, purge)
 //   BUNNY_PULL_ZONE_ID              the pull zone serving the site
 //   BUNNY_BROWSER_MAX_AGE           seconds a browser may keep a page
-//   BUNNY_PURGE_URL                 e.g. https://<zone>.b-cdn.net/*
 //   SITE_ORIGIN                     the canonical origin, e.g. https://example.org
 //   SITE_HOSTS                      hosts the site answers on (comma-separated);
 //                                   each old path is matched on each
@@ -97,6 +98,33 @@ export async function checkRedirects(fetchFn, moved, aliasHosts, origin, { attem
   throw new Error(`redirects not live:\n  ${failures.join('\n  ')}`);
 }
 
+/**
+ * Purge everything the pull zone holds. A URL purge with a wildcard
+ * (https://<zone>.b-cdn.net/*) answered 200 yet left / and other pages cached
+ * from before the build (inka.sh, 2026-12-03), and the edge keeps a page for
+ * thirty days: the zone's own purge has no pattern to miss.
+ */
+export async function purgeZone(api, zoneId) {
+  await api(`/pullzone/${zoneId}/purgeCache`, { method: 'POST' });
+}
+
+/**
+ * Ask the live site for its front page until it is the one this build uploaded.
+ * The sync re-uploads every page, so after a purge that took, the page the edge
+ * serves was stored no earlier than the sync began (`since`); an older one is
+ * an edge copy the purge missed. Asked again while the purge reaches the edge.
+ */
+export async function checkFrontPageFresh(fetchFn, origin, since, { attempts = 10, waitMs = 3000 } = {}) {
+  let lastModified = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const res = await fetchFn(`${origin}/`, { cache: 'no-store' });
+    lastModified = res.headers.get('last-modified');
+    if (res.status === 200 && lastModified && new Date(lastModified) >= since) return;
+    if (attempt < attempts) await new Promise((r) => setTimeout(r, waitMs));
+  }
+  throw new Error(`the front page is still ${lastModified ?? 'undated'}, from before this build (${since.toUTCString()}): the purge did not reach the edge`);
+}
+
 function required(name) {
   const value = env[name];
   if (!value) throw new Error(`${name} must be set`);
@@ -128,7 +156,6 @@ async function main(publicDir, redirectsFile) {
   const key = required('BUNNY_API_KEY');
   const zoneId = required('BUNNY_PULL_ZONE_ID');
   const maxAge = Number(required('BUNNY_BROWSER_MAX_AGE'));
-  const purgeUrl = required('BUNNY_PURGE_URL');
   const origin = required('SITE_ORIGIN').replace(/\/$/, '');
   const hosts = list(required('SITE_HOSTS'));
   if (!('SITE_ALIAS_HOSTS' in env)) throw new Error('SITE_ALIAS_HOSTS must be set (empty for none)');
@@ -150,6 +177,9 @@ async function main(publicDir, redirectsFile) {
   console.log(`  ${moved.length ? moved.map(([f, t]) => `${f} -> ${t}`).join(', ') : 'none'}`);
 
   console.log(`=== Syncing to Bunny Storage: ${required('BUNNY_STORAGE_ZONE')} ===`);
+  // Storage dates uploads to the second; a page uploaded within the second the
+  // sync starts in must not look older than it.
+  const syncStarted = new Date(Math.floor(Date.now() / 1000) * 1000);
   await run('node', [resolve(import.meta.dirname, 'bunny-sync.mjs'), publicDir]);
 
   console.log(`=== Redirect edge rules (moved content ${REDIRECT_STATUS}, alias hosts ${ALIAS_STATUS}) ===`);
@@ -157,8 +187,11 @@ async function main(publicDir, redirectsFile) {
   const { removed, added } = await replaceEdgeRules(api, zoneId, planned);
   console.log(`  removed ${removed}, added ${added}`);
 
-  console.log(`=== Purging ${purgeUrl} ===`);
-  await api(`/purge?url=${encodeURIComponent(purgeUrl)}&async=false`, { method: 'POST' });
+  console.log(`=== Purging pull zone ${zoneId} ===`);
+  await purgeZone(api, zoneId);
+
+  console.log('=== Checking the live front page is this build ===');
+  await checkFrontPageFresh(fetch, origin, syncStarted);
 
   console.log('=== Checking redirects on the live site ===');
   const checked = await checkRedirects(fetch, moved, aliasHosts, origin);

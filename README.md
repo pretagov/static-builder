@@ -12,7 +12,7 @@ drifted apart: a fix in one never reached the others.
 | File | What it does |
 | --- | --- |
 | `server.mjs` | The webhook receiver. One build at a time, saves during a build coalesce into one more, a watchdog with one retry, a held-open connection so Fly does not suspend the machine mid-build, and the failed build's last output on `/healthz`. |
-| `publish.mjs` | Run after the site's build. Sets the pull zone's browser cache, writes redirect pages, syncs the files, replaces the redirect edge rules, purges, then checks every redirect on the live site. Every step fails the build. |
+| `publish.mjs` | Run after the site's build. Sets the pull zone's browser cache, writes redirect pages, syncs the files, replaces the redirect edge rules, purges the whole pull zone, then checks that the live front page is this build and that every redirect answers. Every step fails the build. |
 | `bunny-sync.mjs` | Diff-based upload to a Bunny Storage zone. Hashed assets first, pages last; old hashed assets kept for edge-cached pages; stale pages removed. |
 | `redirects.mjs` | Moved content from `redirects.json`: redirect pages, and the edge rules that answer for them. |
 
@@ -41,7 +41,6 @@ All required. Nothing defaults to one site's values.
 | `BUNNY_API_KEY` | Account API key: pull zone settings, edge rules, purge. |
 | `BUNNY_PULL_ZONE_ID` | The pull zone serving the site. |
 | `BUNNY_BROWSER_MAX_AGE` | Seconds a browser may keep a page. |
-| `BUNNY_PURGE_URL` | What to purge, e.g. `https://<zone>.b-cdn.net/*`. |
 | `SITE_ORIGIN` | The canonical origin, e.g. `https://example.org`. |
 | `SITE_HOSTS` | Every host the site answers on, comma-separated. |
 | `SITE_ALIAS_HOSTS` | Hosts that move to `SITE_ORIGIN` for good, comma-separated. Set it empty for none. |
