@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { replaceEdgeRules, checkRedirects, EDGE_RULE_LIMIT } from './publish.mjs';
+import { replaceEdgeRules, checkRedirects, purgeZone, checkFrontPageFresh, EDGE_RULE_LIMIT } from './publish.mjs';
 import { planRedirectRules } from './redirects.mjs';
 
 const site = { origin: 'https://example.org', hosts: ['example.org'] };
@@ -75,5 +75,42 @@ test('an alias host must send its path on to the origin with a 301', async () =>
   await assert.rejects(
     () => checkRedirects(lost, [], ['www.example.co.uk'], 'https://www.example.com', { attempts: 1 }),
     /www\.example\.co\.uk/,
+  );
+});
+
+test('the purge clears the whole pull zone, not a URL pattern', async () => {
+  // A wildcard URL purge (https://<zone>.b-cdn.net/*) answered 200 yet left /
+  // and other pages cached at the edge from before the build (inka.sh,
+  // 2026-12-03): the zone's own purge clears everything it holds.
+  const calls = [];
+  await purgeZone(async (path, { method = 'GET' } = {}) => { calls.push(`${method} ${path}`); return null; }, 42);
+  assert.deepEqual(calls, ['POST /pullzone/42/purgeCache']);
+});
+
+/** The live front page, last modified at `lastModified` each time it is asked. */
+function frontPage(...lastModified) {
+  const asked = [];
+  const fetchFn = async (url, opts) => {
+    asked.push({ url, cache: opts?.cache });
+    const value = lastModified[Math.min(asked.length - 1, lastModified.length - 1)];
+    return { status: 200, headers: { get: (h) => (h.toLowerCase() === 'last-modified' ? value : null) } };
+  };
+  return { fetchFn, asked };
+}
+
+test('the live front page passes once it is the page this build uploaded', async () => {
+  const since = new Date('2026-12-03T16:53:54Z');
+  const { fetchFn, asked } = frontPage('Fri, 27 Nov 2026 10:21:37 GMT', 'Thu, 03 Dec 2026 16:54:38 GMT');
+  await checkFrontPageFresh(fetchFn, 'https://example.org', since, { attempts: 3, waitMs: 0 });
+  assert.equal(asked.length, 2, 'a stale answer is asked again while the purge reaches the edge');
+  assert.equal(asked[0].url, 'https://example.org/');
+});
+
+test('a front page still from before the build fails, saying when it is from', async () => {
+  const since = new Date('2026-12-03T16:53:54Z');
+  const { fetchFn } = frontPage('Fri, 27 Nov 2026 10:21:37 GMT');
+  await assert.rejects(
+    () => checkFrontPageFresh(fetchFn, 'https://example.org', since, { attempts: 2, waitMs: 0 }),
+    /front page .*27 Nov 2026.*before this build/,
   );
 });
