@@ -17,30 +17,41 @@
 //   BUNNY_STORAGE_PASSWORD=... BUNNY_IMMUTABLE_PREFIXES=_nuxt/,edit/_nuxt/ \
 //   node bunny-sync.mjs <local-dir>
 //
+// The other way, a pull: download what the zone holds under <prefix> that
+// <local-dir> lacks or holds at another size, keeping the zone's paths (so
+// <prefix> lands at <local-dir>/<prefix>). Nothing is uploaded or deleted, and
+// BUNNY_IMMUTABLE_PREFIXES is not needed. A builder uses it to start from the
+// image variants the live site already has instead of making them again:
+//   node bunny-sync.mjs --pull _ipx/ <local-dir>
+//
 // BUNNY_IMMUTABLE_PREFIXES names the framework's content-hashed asset folders
 // (comma-separated): `_nuxt/` for Nuxt, `_next/static/` for Next.js. They go up
 // first and are never deleted (see the stale-file delete below).
 //
 // Exits nonzero if any upload or delete fails.
 
-import { readFile, stat, readdir } from 'node:fs/promises';
-import { join, posix, relative } from 'node:path';
+import { mkdir, readFile, stat, readdir, writeFile } from 'node:fs/promises';
+import { dirname, join, posix, relative } from 'node:path';
 import { argv, exit, env } from 'node:process';
 
-const localDir = argv[2];
-if (!localDir) {
-  console.error('usage: bunny-sync.mjs <local-dir>');
+const PULL = argv[2] === '--pull';
+const pullPrefix = PULL ? argv[3] : null;
+const localDir = PULL ? argv[4] : argv[2];
+if (!localDir || (PULL && !pullPrefix?.endsWith('/'))) {
+  console.error('usage: bunny-sync.mjs <local-dir>\n       bunny-sync.mjs --pull <prefix/> <local-dir>');
   exit(2);
 }
 const ZONE = env.BUNNY_STORAGE_ZONE;
 const HOST = env.BUNNY_STORAGE_ENDPOINT;
 const KEY = env.BUNNY_STORAGE_PASSWORD;
 const PARALLEL = parseInt(env.BUNNY_SYNC_PARALLEL ?? '16', 10);
-if (!ZONE || !HOST || !KEY || !env.BUNNY_IMMUTABLE_PREFIXES) {
-  console.error('BUNNY_STORAGE_ZONE, BUNNY_STORAGE_ENDPOINT, BUNNY_STORAGE_PASSWORD, BUNNY_IMMUTABLE_PREFIXES must be set');
+if (!ZONE || !HOST || !KEY || (!PULL && !env.BUNNY_IMMUTABLE_PREFIXES)) {
+  console.error(PULL
+    ? 'BUNNY_STORAGE_ZONE, BUNNY_STORAGE_ENDPOINT, BUNNY_STORAGE_PASSWORD must be set'
+    : 'BUNNY_STORAGE_ZONE, BUNNY_STORAGE_ENDPOINT, BUNNY_STORAGE_PASSWORD, BUNNY_IMMUTABLE_PREFIXES must be set');
   exit(2);
 }
-const IMMUTABLE_PREFIXES = env.BUNNY_IMMUTABLE_PREFIXES.split(',').map((p) => p.trim()).filter(Boolean);
+const IMMUTABLE_PREFIXES = (env.BUNNY_IMMUTABLE_PREFIXES ?? '').split(',').map((p) => p.trim()).filter(Boolean);
 const isImmutableAsset = (rel) => IMMUTABLE_PREFIXES.some((prefix) => rel.startsWith(prefix));
 // A bare host (uk.storage.bunnycdn.com) is Bunny over https; a URL with its
 // own scheme is used as given, which is how the tests reach a fake zone.
@@ -111,8 +122,9 @@ function contentTypeMismatch(remoteType, want) {
 
 // ---------- file/listing helpers ----------
 
-async function walkLocal(root) {
+async function walkLocal(root, { missingIsEmpty = false } = {}) {
   const out = new Map(); // posix-relative path → { absPath, size }
+  if (missingIsEmpty && !(await stat(root).catch((e) => { if (e.code === 'ENOENT') return null; throw e; }))) return out;
   async function recurse(dir) {
     const entries = await readdir(dir, { withFileTypes: true });
     await Promise.all(entries.map(async (e) => {
@@ -161,7 +173,7 @@ async function listBunny(path = '/') {
   return res.json();
 }
 
-async function walkBunny() {
+async function walkBunny(start = '/') {
   const out = new Map(); // posix-relative path → { size, contentType }
   async function recurse(prefix) {
     const items = await listBunny(prefix);
@@ -184,7 +196,7 @@ async function walkBunny() {
     // upstream — small enough to be fine here.
     await Promise.all(subdirs.map(recurse));
   }
-  await recurse('/');
+  await recurse(start);
   return out;
 }
 
@@ -234,6 +246,15 @@ async function putOne(rel, absPath) {
     const text = await res.text().catch(() => '');
     throw new Error(`PUT ${rel} → ${res.status} ${text.slice(0, 120)}`);
   }
+}
+
+async function getOne(rel) {
+  const url = `${BASE}/${encodePathForUrl(rel)}`;
+  const res = await fetchRetry(url, { headers: { AccessKey: KEY } });
+  if (!res.ok) throw new Error(`GET ${rel} → ${res.status}`);
+  const target = join(localDir, ...rel.split('/'));
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, Buffer.from(await res.arrayBuffer()));
 }
 
 async function deleteOne(rel) {
@@ -352,7 +373,21 @@ async function main() {
   }
 }
 
-main().catch((e) => {
+async function pull() {
+  const t0 = Date.now();
+  console.log(`[pull] remote=${BASE}/${pullPrefix} local=${localDir} parallel=${PARALLEL}`);
+  const [local, remote] = await Promise.all([walkLocal(localDir, { missingIsEmpty: true }), walkBunny(`/${pullPrefix}`)]);
+  const toGet = [...remote].filter(([rel, rf]) => local.get(rel)?.size !== rf.size).map(([rel]) => rel);
+  console.log(`[pull] remote files: ${remote.size}, download: ${toGet.length}, unchanged: ${remote.size - toGet.length}`);
+  const errors = toGet.length ? await runBounded(toGet, getOne, 'pull') : [];
+  console.log(`[pull] complete in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  if (errors.length) {
+    console.error(`[pull] FAILED: ${errors.length} errors`);
+    exit(1);
+  }
+}
+
+(PULL ? pull() : main()).catch((e) => {
   console.error('[sync] fatal:', e);
   exit(1);
 });
