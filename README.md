@@ -13,7 +13,7 @@ drifted apart: a fix in one never reached the others.
 | --- | --- |
 | `server.mjs` | The webhook receiver. One build at a time, saves during a build coalesce into one more, a watchdog with one retry, a held-open connection so Fly does not suspend the machine mid-build, and the failed build's last output on `/healthz`. |
 | `publish.mjs` | Run after the site's build. Sets the pull zone's browser cache, writes redirect pages, syncs the files, replaces the redirect edge rules, purges, then checks every redirect on the live site. Every step fails the build. |
-| `bunny-sync.mjs` | Diff-based upload to a Bunny Storage zone. Hashed assets first, pages last; old hashed assets kept for edge-cached pages; stale pages removed. |
+| `bunny-sync.mjs` | Diff-based upload to a Bunny Storage zone. Hashed assets first, pages last; old hashed assets kept for edge-cached pages; stale pages removed. With `--pull <prefix/> <dir>`, the other way: downloads what the zone has under the prefix and the folder lacks, uploading and deleting nothing (a builder image starting from the live site's image variants). |
 | `redirects.mjs` | Moved content from `redirects.json`: redirect pages, and the edge rules that answer for them. |
 
 ## Using it in a site
