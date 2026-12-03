@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import os from 'node:os';
 
@@ -19,6 +19,14 @@ async function fakeZone(objects) {
   const calls = [];
   const server = createServer((req, res) => {
     const path = decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(`/${ZONE}/`, '');
+    if (req.method === 'GET' && path !== '' && !path.endsWith('/')) {
+      // A file: its bytes, as the zone stores them.
+      calls.push({ method: 'GET', path, contentType: null });
+      const object = objects[path];
+      if (!object) { res.writeHead(404).end(); return; }
+      res.writeHead(200).end(object.body ?? Buffer.alloc(object.size));
+      return;
+    }
     if (req.method === 'GET') {
       // A directory listing: the immediate children of `path`.
       const children = new Map();
@@ -55,9 +63,9 @@ function build(files) {
   return dir;
 }
 
-function sync(dir, endpoint, prefixes) {
+function sync(dir, endpoint, prefixes, args = [dir]) {
   return new Promise((resolveRun) => {
-    const child = spawn('node', [SYNC, dir], {
+    const child = spawn('node', [SYNC, ...args], {
       env: {
         ...process.env,
         BUNNY_STORAGE_ZONE: ZONE,
@@ -118,4 +126,37 @@ test('the hashed-asset folders must be named', async () => {
   const code = await new Promise((r) => child.on('exit', r));
   assert.equal(code, 2);
   assert.match(err.join(''), /BUNNY_IMMUTABLE_PREFIXES/);
+});
+
+test('--pull downloads what the zone has under a prefix and the folder lacks, and changes nothing remote', async (t) => {
+  const fresh = Buffer.from('a variant only the zone has');
+  const changed = Buffer.from('the zone has a newer, longer copy');
+  const zone = await fakeZone({
+    '_ipx/w_800/photo.jpg': { size: fresh.length, body: fresh },
+    '_ipx/w_400/logo.png': { size: changed.length, body: changed },
+    '_ipx/w_200/same.png': { size: 4, body: Buffer.from('same') },
+    'index.html': { size: 4, body: Buffer.from('page') },
+  });
+  t.after(zone.close);
+  const dir = build({ '_ipx/w_400/logo.png': 'old', '_ipx/w_200/same.png': 'same' });
+
+  const { code, log } = await sync(dir, zone.endpoint, '', ['--pull', '_ipx/', dir]);
+  assert.equal(code, 0, log);
+
+  assert.deepEqual(readFileSync(join(dir, '_ipx/w_800/photo.jpg')), fresh, 'a file the folder lacks is downloaded');
+  assert.deepEqual(readFileSync(join(dir, '_ipx/w_400/logo.png')), changed, 'a file of another size is replaced');
+  const gets = zone.calls.filter((c) => c.method === 'GET').map((c) => c.path).sort();
+  assert.deepEqual(gets, ['_ipx/w_400/logo.png', '_ipx/w_800/photo.jpg'], 'a file of the same size is not fetched, nor anything outside the prefix');
+  assert.equal(existsSync(join(dir, 'index.html')), false, 'nothing outside the prefix is pulled');
+  assert.deepEqual(zone.calls.filter((c) => c.method !== 'GET'), [], 'a pull never uploads or deletes');
+});
+
+test('--pull into a folder that does not exist yet creates it', async (t) => {
+  const zone = await fakeZone({ '_ipx/a.png': { size: 3, body: Buffer.from('png') } });
+  t.after(zone.close);
+  const dir = join(mkdtempSync(join(os.tmpdir(), 'pull-')), 'cache');
+
+  const { code, log } = await sync(dir, zone.endpoint, '', ['--pull', '_ipx/', dir]);
+  assert.equal(code, 0, log);
+  assert.equal(readFileSync(join(dir, '_ipx/a.png'), 'utf8'), 'png');
 });
