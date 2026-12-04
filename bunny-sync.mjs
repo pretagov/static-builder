@@ -316,6 +316,7 @@ async function main() {
   // storage replica — re-PUTting to the primary overwrites + re-replicates.
   const FORCE = !!env.BUNNY_SYNC_FORCE;
   const toUpload = [];
+  const why = { missing: 0, size: 0, html: 0, type: 0 };
   for (const [rel, lf] of local) {
     const rf = remote.get(rel);
     // ALWAYS re-upload HTML. A size-only diff is blind to same-byte-size content
@@ -334,6 +335,16 @@ async function main() {
     // files we don't type (Bunny's own inference) are never churned.
     const typeWrong = rf && contentTypeMismatch(rf.contentType, contentTypeFor(rel));
     if (FORCE || !rf || rf.size !== lf.size || rel.endsWith('.html') || typeWrong) {
+      // Tally WHICH condition sent it. Totals alone cannot tell an expected
+      // full upload (every asset hash is new) from a bug that never converges
+      // (e.g. a stored type we re-PUT every build because the zone does not
+      // keep it). One reason per file, in the order the test above reads.
+      if (!FORCE) {
+        if (!rf) why.missing += 1;
+        else if (rf.size !== lf.size) why.size += 1;
+        else if (rel.endsWith('.html')) why.html += 1;
+        else why.type += 1;
+      }
       toUpload.push({ rel, absPath: lf.absPath });
     }
   }
@@ -356,6 +367,9 @@ async function main() {
   }
 
   console.log(`[sync] upload: ${toUpload.length}, delete: ${toDelete.length}, unchanged: ${local.size - toUpload.length}`);
+  if (!FORCE) {
+    console.log(`[sync] why: missing ${why.missing}, size ${why.size}, html ${why.html}, type ${why.type}`);
+  }
 
   const uploadErrors = toUpload.length
     ? await runBounded(toUpload, ({ rel, absPath }) => putOne(rel, absPath), 'upload')
