@@ -119,3 +119,35 @@ test('the hashed-asset folders must be named', async () => {
   assert.equal(code, 2);
   assert.match(err.join(''), /BUNNY_IMMUTABLE_PREFIXES/);
 });
+
+test('the sync says WHY each file goes up, so a full re-upload can be diagnosed', async (t) => {
+  // A production run uploaded 4913 of 4971 files with only 58 unchanged, and the
+  // log said only how many — not which of the four conditions fired. Totals
+  // without reasons cannot tell "every asset hash is new" (expected) from
+  // "every _ipx object re-uploads every build forever" (a bug).
+  const zone = await fakeZone({
+    // same size, same type, not HTML → the only file that should be skipped
+    'assets/stable.css': { size: 4, contentType: 'text/css' },
+    // same size, right type, but HTML is always re-sent
+    'page/index.html': { size: 18, contentType: 'text/html' },
+    // size differs → changed bytes
+    'assets/grown.js': { size: 1, contentType: 'text/javascript' },
+    // bytes match, stored type disagrees with what we would set
+    '_ipx/w_800&f_webp/img': { size: 3, contentType: 'application/octet-stream' },
+  });
+  t.after(zone.close);
+  const dir = build({
+    'assets/stable.css': 'a{}\n',
+    'page/index.html': '<html>page</html>\n',
+    'assets/grown.js': 'console.log(1)',
+    '_ipx/w_800&f_webp/img': 'xxx',
+    'assets/brand-new.js': 'console.log(2)',   // absent remotely
+  });
+
+  const { code, log } = await sync(dir, zone.endpoint, 'assets/');
+  assert.equal(code, 0, log);
+
+  assert.match(log, /\[sync\] upload: 4, delete: 0, unchanged: 1/, log);
+  // One reason per file, in the order the condition is evaluated.
+  assert.match(log, /\[sync\] why: missing 1, size 1, html 1, type 1/, log);
+});
